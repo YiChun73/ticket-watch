@@ -1,0 +1,5 @@
+state.json
+state.json.tmp
+watch.log
+__pycache__/
+.DS_Store
