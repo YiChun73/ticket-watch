@@ -41,10 +41,16 @@ def save_state(state):
         json.dump(state, f)
 
 
+def stop_watching():
+    target = f"gui/{os.getuid()}/{LABEL}"
+    subprocess.run(["/bin/launchctl", "disable", target], check=False)
+    subprocess.run(["/bin/launchctl", "bootout", target], check=False)
+
+
 def fetch_event():
     req = urllib.request.Request(URL, headers={"User-Agent": UA, "Accept-Language": "zh-TW"})
     html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
-    chunks = re.findall(r'streamController\.enqueue\((".*?")\);', html, re.S)
+    chunks = re.findall(r'streamController\.enqueue\(("(?:[^"\\]+|\\.)*")\);', html, re.S)
     if not chunks:
         raise ValueError("embedded data not found")
     arr = json.loads("".join(json.loads(c) for c in chunks).split("\n")[0])
@@ -56,6 +62,11 @@ def fetch_event():
         if isinstance(v, dict):
             return {arr[int(k[1:])]: dec(x) for k, x in v.items()}
         if isinstance(v, list):
+            if v and isinstance(v[0], str):
+                if v[0] != "D":
+                    return None
+                at = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(milliseconds=v[1])
+                return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
             return [dec(x) for x in v]
         return v
 
@@ -72,7 +83,7 @@ def check(event):
             if not (inv.get("isShow") and inv.get("isOnSale")):
                 continue
             if inv.get("unlimited") or (inv.get("amount") or 0) > 0:
-                open_zones.append(f"{inv['spec']}（剩 {'不限' if inv.get('unlimited') else inv['amount']}）")
+                open_zones.append(f"{inv['spec']} {inv['specPrice']} 元（剩 {'不限' if inv.get('unlimited') else inv['amount']}）")
     available = bool(open_zones) or status in (None, "ticketsSellingFast")
     return status, available, open_zones, ends
 
@@ -80,7 +91,7 @@ def check(event):
 def main():
     state = load_state()
     if state.get("ended"):
-        subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], check=False)
+        stop_watching()
         return
 
     try:
@@ -104,7 +115,7 @@ def main():
     if available and not state.get("available"):
         body = "、".join(zones) if zones else f"狀態：{status}"
         notify("🎟️ 有票了！眺高 NYE PARTY", body)
-        subprocess.run(["/usr/bin/say", "-v", "Flo", "眺高跨年有票了，快去買"], check=False)
+        subprocess.run(["/usr/bin/say", "-v", "Meijia", "眺高跨年有票了，快去買"], check=False)
         subprocess.run(["/usr/bin/open", URL], check=False)
     elif not available and state.get("available"):
         notify("又售完了", "眺高 NYE PARTY 剛剛又被買走了", "Basso")
@@ -118,7 +129,7 @@ def main():
         log("sales ended; stopping")
     save_state(state)
     if sales_over:
-        subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], check=False)
+        stop_watching()
 
 
 if __name__ == "__main__":
