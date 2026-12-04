@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.request
@@ -13,6 +14,8 @@ LABEL = "local.ticket-watch"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(HERE, "state.json")
 FAIL_ALERT_AFTER = 15
+FETCH_DEADLINE = 45
+REMINDER_RUNS = (6, 11, 16)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 
@@ -28,17 +31,24 @@ def notify(title, body, sound="Glass"):
     subprocess.run(["/usr/bin/osascript", "-e", script], check=False)
 
 
+def alert(title, body, speech):
+    notify(title, body)
+    subprocess.run(["/usr/bin/say", "-v", "Meijia", speech], check=False)
+
+
 def load_state():
     try:
         with open(STATE) as f:
             return json.load(f)
     except (OSError, ValueError):
-        return {"available": False, "failures": 0, "fail_alerted": False, "ended": False}
+        return {"open_runs": 0, "failures": 0, "fail_alerted": False, "ended": False}
 
 
 def save_state(state):
-    with open(STATE, "w") as f:
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(state, f)
+    os.replace(tmp, STATE)
 
 
 def stop_watching():
@@ -47,10 +57,23 @@ def stop_watching():
     subprocess.run(["/bin/launchctl", "bootout", target], check=False)
 
 
+def keep_awake():
+    subprocess.Popen(["/usr/bin/caffeinate", "-s", "-t", "90"], start_new_session=True)
+
+
+def on_fetch_timeout(signum, frame):
+    raise TimeoutError(f"no complete response within {FETCH_DEADLINE}s")
+
+
 def fetch_event():
     req = urllib.request.Request(URL, headers={"User-Agent": UA, "Accept-Language": "zh-TW"})
-    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
-    chunks = re.findall(r'streamController\.enqueue\(("(?:[^"\\]+|\\.)*")\);', html, re.S)
+    signal.signal(signal.SIGALRM, on_fetch_timeout)
+    signal.alarm(FETCH_DEADLINE)
+    try:
+        html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+    finally:
+        signal.alarm(0)
+    chunks = re.findall(r'streamController\.enqueue\(("(?:[^"\\]|\\.)*")\);', html, re.S)
     if not chunks:
         raise ValueError("embedded data not found")
     arr = json.loads("".join(json.loads(c) for c in chunks).split("\n")[0])
@@ -73,19 +96,32 @@ def fetch_event():
     return dec(0)["loaderData"]["routes/events.$eventId._index"]["event"]
 
 
-def check(event):
-    status = event.get("ticketStatus")
+def parse_time(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def purchasable(ticket, now):
+    start, end = ticket.get("startedAt"), ticket.get("endedAt")
+    return (ticket.get("isShow") is not False and ticket.get("published") is not False
+            and ticket.get("buyable")
+            and not (start and now < parse_time(start))
+            and not (end and now >= parse_time(end)))
+
+
+def check(event, now):
     open_zones = []
     ends = []
     for t in event["tickets"]:
-        ends.append(t.get("endedAt"))
+        ends.append(t.get("endedAt") and parse_time(t["endedAt"]))
+        if not purchasable(t, now):
+            continue
         for inv in t.get("inventories") or []:
             if not (inv.get("isShow") and inv.get("isOnSale")):
                 continue
             if inv.get("unlimited") or (inv.get("amount") or 0) > 0:
-                open_zones.append(f"{inv['spec']} {inv['specPrice']} 元（剩 {'不限' if inv.get('unlimited') else inv['amount']}）")
-    available = bool(open_zones) or status in (None, "ticketsSellingFast")
-    return status, available, open_zones, ends
+                open_zones.append(f"{inv.get('spec', '?')} {inv.get('specPrice', '?')} 元（剩 {'不限' if inv.get('unlimited') else inv['amount']}）")
+    closes_at = max(ends) if ends and all(ends) else None
+    return event.get("ticketStatus"), open_zones, closes_at
 
 
 def main():
@@ -93,36 +129,38 @@ def main():
     if state.get("ended"):
         stop_watching()
         return
+    keep_awake()
+    now = dt.datetime.now(dt.timezone.utc)
 
     try:
-        event = fetch_event()
-        status, available, zones, ends = check(event)
+        status, zones, closes_at = check(fetch_event(), now)
     except Exception as e:  # network/parse failures are counted, not fatal
         state["failures"] = state.get("failures", 0) + 1
         log(f"ERROR ({state['failures']}): {e!r}")
         if state["failures"] >= FAIL_ALERT_AFTER and not state.get("fail_alerted"):
             notify("購票監看異常", f"已連續 {state['failures']} 次讀不到頁面，請看 log", "Basso")
             state["fail_alerted"] = True
-        save_state(state)
-        return
+        last_close = state.get("closes_at")
+        sales_over = bool(last_close) and dt.datetime.fromisoformat(last_close) < now
+    else:
+        if state.get("fail_alerted"):
+            notify("購票監看恢復", "頁面又讀得到了，繼續監看中")
+        state["failures"] = 0
+        state["fail_alerted"] = False
+        log(f"status={status} available={bool(zones)} zones={zones}")
 
-    if state.get("fail_alerted"):
-        notify("購票監看恢復", "頁面又讀得到了，繼續監看中")
-    state["failures"] = 0
-    state["fail_alerted"] = False
-    log(f"status={status} available={available} zones={zones}")
+        open_runs = state.get("open_runs", 0) + 1 if zones else 0
+        if open_runs == 1:
+            alert("🎟️ 有票了！眺高 NYE PARTY", "、".join(zones), "眺高跨年有票了，快去買")
+            subprocess.run(["/usr/bin/open", URL], check=False)
+        elif open_runs in REMINDER_RUNS:
+            alert("🎟️ 還有票！眺高 NYE PARTY", "、".join(zones), "眺高跨年還有票，快去買")
+        elif not zones and state.get("open_runs"):
+            notify("又售完了", "眺高 NYE PARTY 剛剛又被買走了", "Basso")
+        state["open_runs"] = open_runs
+        state["closes_at"] = closes_at and closes_at.isoformat()
+        sales_over = status == "ticketSalesEnded" or bool(closes_at and closes_at < now)
 
-    if available and not state.get("available"):
-        body = "、".join(zones) if zones else f"狀態：{status}"
-        notify("🎟️ 有票了！眺高 NYE PARTY", body)
-        subprocess.run(["/usr/bin/say", "-v", "Meijia", "眺高跨年有票了，快去買"], check=False)
-        subprocess.run(["/usr/bin/open", URL], check=False)
-    elif not available and state.get("available"):
-        notify("又售完了", "眺高 NYE PARTY 剛剛又被買走了", "Basso")
-    state["available"] = available
-
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
-    sales_over = status == "ticketSalesEnded" or (ends and all(e and e < now for e in ends))
     if sales_over:
         state["ended"] = True
         notify("購票監看結束", "售票期已截止，停止監看")
