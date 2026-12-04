@@ -24,11 +24,12 @@ After 15 consecutive failed runs, the watcher posts `購票監看異常`. When t
 - `launchd/local.ticket-watch.plist` is a template for the launchd job. `__REPO_DIR__` stands for the directory that holds `watch.py`.
 - `tests/verify.py` replaces `subprocess` with a recorder and checks the `osascript`, `say`, `open`, `launchctl`, and `caffeinate` calls across 28 scenarios.
 - `tests/extra.py` checks parser edge cases and measures how long the spoken alert is.
+- `tests/fixtures/event-page.html` is the sold-out event page as the site served it on 2026-12-04. Its first line records the source URL and the capture time.
 - `state.json` and `watch.log` are created at run time and are not tracked.
 
 ## Run the tests
 
-The tests download the live event page as their base data, so they need network access. They can fail after the event page changes or goes away.
+`tests/verify.py` feeds `tests/fixtures/event-page.html` through the real parser instead of downloading the page. It also gives `watch.py` a clock that is frozen at the capture time in that file. The results therefore depend on neither network access nor today's date. To test against the current page, save the page over the fixture and update the capture time in its first line.
 
 ```
 /usr/bin/python3 -I tests/verify.py watch.py

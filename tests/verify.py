@@ -18,6 +18,20 @@ import urllib.request
 
 SOURCE = sys.argv[1]
 results = []
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "event-page.html")
+with open(FIXTURE, encoding="utf-8") as f:
+    PAGE = f.read()
+CAPTURED_AT = dt.datetime.fromisoformat(re.search(r" at (\S+) -->", PAGE).group(1).replace("Z", "+00:00"))
+clock = [CAPTURED_AT]
+
+
+class FrozenDatetime(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return clock[0].astimezone(tz) if tz else clock[0].astimezone().replace(tzinfo=None)
+
+
+FROZEN_DT = types.SimpleNamespace(datetime=FrozenDatetime, timezone=dt.timezone, timedelta=dt.timedelta)
 
 
 def load():
@@ -59,6 +73,7 @@ class Run:
 
 class Scenario:
     def __init__(self, state=None):
+        clock[0] = CAPTURED_AT
         d = tempfile.mkdtemp()
         self.path = os.path.join(d, "state.json")
         if state is not None:
@@ -71,6 +86,7 @@ class Scenario:
         w.subprocess = types.SimpleNamespace(run=lambda a, **k: calls.append(list(a)),
                                              Popen=lambda a, **k: popens.append(list(a)))
         w.STATE = self.path
+        w.dt = FROZEN_DT
         if json_module:
             w.json = json_module
 
@@ -94,12 +110,15 @@ class Scenario:
 
 
 w0 = load()
-LIVE = w0.fetch_event()
-now = dt.datetime.now(dt.timezone.utc)
+real_urlopen = urllib.request.urlopen
+urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(PAGE.encode("utf-8"))
+SAVED = w0.fetch_event()
+urllib.request.urlopen = real_urlopen
+now = CAPTURED_AT
 
 
-def live(**event_changes):
-    ev = copy.deepcopy(LIVE)
+def saved(**event_changes):
+    ev = copy.deepcopy(SAVED)
     ev.update(event_changes)
     return ev
 
@@ -110,7 +129,7 @@ def with_release(ev, ticket=0, amount=1):
 
 
 def second_batch(**ticket_changes):
-    ev = live()
+    ev = saved()
     t = copy.deepcopy(ev["tickets"][0])
     t.update(title="第二波", startedAt=iso(now + dt.timedelta(days=1)), published=True, isShow=True, buyable=True)
     for inv in t["inventories"]:
@@ -120,10 +139,10 @@ def second_batch(**ticket_changes):
     return ev
 
 
-r = Scenario().run(live())
-record("live sold-out page raises no alert", r.alerts() == [] and r.error is None, str(r.alerts()))
+r = Scenario().run(saved())
+record("saved sold-out page raises no alert", r.alerts() == [] and r.error is None, str(r.alerts()))
 
-r = Scenario().run(with_release(live()))
+r = Scenario().run(with_release(saved()))
 record("a real 0 -> 1 release alerts, speaks and opens the page", r.said() and r.opened(), str(r.titles()))
 
 s = Scenario()
@@ -136,20 +155,20 @@ for name, change in [("hidden", {"isShow": False}), ("unpublished", {"published"
     r = Scenario().run(second_batch(startedAt=iso(now - dt.timedelta(minutes=1)), **change))
     record(f"{name} ticket with stock does not alert", not r.said(), str(r.titles()))
 
-ev = with_release(live(ticketStatus="ticketSalesEnded"))
+ev = with_release(saved(ticketStatus="ticketSalesEnded"))
 ev["tickets"][0]["endedAt"] = iso(now - dt.timedelta(minutes=1))
 r = Scenario().run(ev)
 record("leftover stock after the sale closed does not alert, watcher stops",
        not r.said() and r.launchctl() == ["disable", "bootout"], f"titles={r.titles()} launchctl={r.launchctl()}")
 
-r = Scenario().run(live(ticketStatus=None))
+r = Scenario().run(saved(ticketStatus=None))
 record("ticketStatus null with no stock does not alert", not r.alerts(), str(r.titles()))
-ev = live()
+ev = saved()
 del ev["ticketStatus"]
 r = Scenario().run(ev)
 record("ticketStatus missing with no stock does not alert", not r.alerts(), str(r.titles()))
 
-ev = with_release(live())
+ev = with_release(saved())
 del ev["tickets"][0]["inventories"][0]["spec"], ev["tickets"][0]["inventories"][0]["specPrice"]
 r = Scenario().run(ev)
 record("zone without spec/specPrice still alerts", r.said(), repr(r.error) if r.error else str(r.titles()))
@@ -157,32 +176,32 @@ record("zone without spec/specPrice still alerts", r.said(), repr(r.error) if r.
 s = Scenario()
 spoken, opened = [], []
 for n in range(1, 18):
-    r = s.run(with_release(live()))
+    r = s.run(with_release(saved()))
     if r.said():
         spoken.append(n)
     if r.opened():
         opened.append(n)
-r = s.run(live())
+r = s.run(saved())
 record("open tickets are re-announced at runs 6, 11, 16 without reopening the page",
        spoken == [1, 6, 11, 16] and opened == [1], f"spoken={spoken} opened={opened}")
 record("sold out again after an opening is announced", "又售完了" in r.titles(), str(r.titles()))
 
 s = Scenario()
-ev = live()
-ev["tickets"][0]["endedAt"] = iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=3))
+ev = saved()
+ev["tickets"][0]["endedAt"] = iso(clock[0] + dt.timedelta(seconds=3))
 s.run(ev)
-time.sleep(3.5)
+clock[0] += dt.timedelta(seconds=3.5)
 r = s.run(urllib.error.URLError("page gone"))
 record("deadline passing while the page is unreachable still stops the watcher",
        r.launchctl() == ["disable", "bootout"] and "購票監看結束" in r.titles(), f"launchctl={r.launchctl()} titles={r.titles()}")
 
 s = Scenario({"failures": 14, "fail_alerted": False, "ended": False})
 r1 = s.run(urllib.error.URLError("down"))
-r2 = s.run(live())
+r2 = s.run(saved())
 record("15th failure alerts once, recovery is announced",
        r1.titles() == ["購票監看異常"] and r2.titles() == ["購票監看恢復"], f"{r1.titles()} {r2.titles()}")
 
-r = Scenario({"ended": True}).run(live())
+r = Scenario({"ended": True}).run(saved())
 record("ended state disables then boots out", r.launchctl() == ["disable", "bootout"], str(r.launchctl()))
 
 before = {"open_runs": 0, "failures": 2, "fail_alerted": False, "ended": False}
@@ -195,10 +214,10 @@ def dump_then_crash(obj, f):
 
 
 fake_json = types.SimpleNamespace(load=json.load, loads=json.loads, dumps=json.dumps, dump=dump_then_crash)
-r = s.run(live(), json_module=fake_json)
+r = s.run(saved(), json_module=fake_json)
 record("a crash while saving leaves the previous state readable", r.state == before, repr(r.state))
 
-r = Scenario().run(live())
+r = Scenario().run(saved())
 cmd = next((p for p in r.popens if p[0] == "/usr/bin/caffeinate"), None)
 kind = "no caffeinate spawned"
 if cmd:
@@ -212,42 +231,42 @@ record("each run holds an idle-sleep assertion, which also applies on battery",
        kind == "PreventUserIdleSystemSleep", kind)
 
 s = Scenario()
-ev = live()
-ev["tickets"][0]["endedAt"] = iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=3))
+ev = saved()
+ev["tickets"][0]["endedAt"] = iso(clock[0] + dt.timedelta(seconds=3))
 s.run(ev)
-time.sleep(3.5)
-r = s.run(live(tickets=[]))
+clock[0] += dt.timedelta(seconds=3.5)
+r = s.run(saved(tickets=[]))
 record("page that lists no tickets after the deadline still stops the watcher",
        r.launchctl() == ["disable", "bootout"], f"launchctl={r.launchctl()} state={r.state}")
 
-r = Scenario().run(live(tickets=[]))
+r = Scenario().run(saved(tickets=[]))
 record("page that lists no tickets counts as a failure, not as sold out",
        isinstance(r.state, dict) and r.state.get("failures") == 1 and not r.alerts(), str(r.state))
 
 for label, fraction in [("1-digit", "9"), ("7-digit", "9999999")]:
-    ev = live()
+    ev = saved()
     ev["tickets"][0]["startedAt"] = f"2026-11-26T09:00:00.{fraction}Z"
     ev["tickets"][0]["endedAt"] = f"2026-12-20T15:59:59.{fraction}Z"
     r = Scenario().run(ev)
     record(f"{label} fractional seconds parse", isinstance(r.state, dict) and r.state.get("failures") == 0, str(r.state))
 
-ev = live()
+ev = saved()
 inv0 = ev["tickets"][0]["inventories"][0]
 inv0.update(unlimited=True, amount=0)
 r = Scenario().run(ev)
 record("unlimited zone with amount 0 does not alert (site shows it sold out)", not r.said(), str(r.titles()))
 
 for flag in ("isOnSale", "isShow"):
-    ev = with_release(live(), amount=2)
+    ev = with_release(saved(), amount=2)
     ev["tickets"][0]["inventories"][0][flag] = False
     r = Scenario().run(ev)
     record(f"zone with {flag}=False and stock alerts (site still offers it)", r.said(), str(r.titles()))
 
 s = Scenario()
-ev = with_release(live())
-ev["tickets"][0]["endedAt"] = iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=3))
+ev = with_release(saved())
+ev["tickets"][0]["endedAt"] = iso(clock[0] + dt.timedelta(seconds=3))
 s.run(ev)
-time.sleep(3.5)
+clock[0] += dt.timedelta(seconds=3.5)
 r = s.run(ev)
 record("sale closing during an open streak says only that watching ended", r.titles() == ["購票監看結束"], str(r.titles()))
 
@@ -278,7 +297,7 @@ def child(mode, arg, limit):
         return f"still running after {limit}s", False
 
 
-html = urllib.request.urlopen(urllib.request.Request(w0.URL, headers={"User-Agent": w0.UA}), timeout=30).read().decode()
+html = PAGE
 payload = re.findall(r'streamController\.enqueue\(("[^"\\]*(?:\\.[^"\\]*)*")\);', html, re.S)[0]
 fn = tempfile.mktemp(suffix=".html")
 with open(fn, "w") as f:
