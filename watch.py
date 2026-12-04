@@ -58,7 +58,7 @@ def stop_watching():
 
 
 def keep_awake():
-    subprocess.Popen(["/usr/bin/caffeinate", "-s", "-t", "90"], start_new_session=True)
+    subprocess.Popen(["/usr/bin/caffeinate", "-i", "-t", "90"], start_new_session=True)
 
 
 def on_fetch_timeout(signum, frame):
@@ -97,7 +97,8 @@ def fetch_event():
 
 
 def parse_time(s):
-    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    s = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), s.replace("Z", "+00:00"))
+    return dt.datetime.fromisoformat(s)
 
 
 def purchasable(ticket, now):
@@ -109,6 +110,8 @@ def purchasable(ticket, now):
 
 
 def check(event, now):
+    if not event["tickets"]:
+        raise ValueError("event lists no tickets")
     open_zones = []
     ends = []
     for t in event["tickets"]:
@@ -116,11 +119,9 @@ def check(event, now):
         if not purchasable(t, now):
             continue
         for inv in t.get("inventories") or []:
-            if not (inv.get("isShow") and inv.get("isOnSale")):
-                continue
-            if inv.get("unlimited") or (inv.get("amount") or 0) > 0:
-                open_zones.append(f"{inv.get('spec', '?')} {inv.get('specPrice', '?')} 元（剩 {'不限' if inv.get('unlimited') else inv['amount']}）")
-    closes_at = max(ends) if ends and all(ends) else None
+            if (inv.get("amount") or 0) > 0:
+                open_zones.append(f"{inv.get('spec', '?')} {inv.get('specPrice', '?')} 元（剩 {inv['amount']}）")
+    closes_at = max(ends) if all(ends) else None
     return event.get("ticketStatus"), open_zones, closes_at
 
 
@@ -148,6 +149,7 @@ def main():
         state["failures"] = 0
         state["fail_alerted"] = False
         log(f"status={status} available={bool(zones)} zones={zones}")
+        sales_over = status == "ticketSalesEnded" or bool(closes_at and closes_at < now)
 
         open_runs = state.get("open_runs", 0) + 1 if zones else 0
         if open_runs == 1:
@@ -155,11 +157,10 @@ def main():
             subprocess.run(["/usr/bin/open", URL], check=False)
         elif open_runs in REMINDER_RUNS:
             alert("🎟️ 還有票！眺高 NYE PARTY", "、".join(zones), "眺高跨年還有票，快去買")
-        elif not zones and state.get("open_runs"):
+        elif not zones and state.get("open_runs") and not sales_over:
             notify("又售完了", "眺高 NYE PARTY 剛剛又被買走了", "Basso")
         state["open_runs"] = open_runs
         state["closes_at"] = closes_at and closes_at.isoformat()
-        sales_over = status == "ticketSalesEnded" or bool(closes_at and closes_at < now)
 
     if sales_over:
         state["ended"] = True
